@@ -1,28 +1,26 @@
 #!/usr/bin/env bash
-# copilot-sandbox <branch> [repo-path] [--yolo] [--yolo-timeout=<seconds>]
+# copilot-sandbox <branch> [repo-path] [--timeout=<seconds>]
 #
 # Creates/reuses a sibling git worktree for <branch> next to the target repo,
 # then launches a throwaway, isolated container (Podman preferred, Docker
 # fallback) with that worktree mounted, and drops you into an interactive
-# Copilot CLI session inside it.
+# Copilot CLI session inside it, running unattended/AFK style: every
+# tool/URL is auto-approved (--allow-all-tools --allow-all-urls), no
+# confirmation prompts. If you want the regular interactive/confirm-each-tool
+# Copilot CLI, just run `copilot` directly instead of this script.
 #
-# The container is auto-removed on exit. The worktree (and any commits made
-# inside the container) always persist on the host regardless.
-#
-# --yolo: run Copilot with --allow-all-tools --allow-all-urls (auto-approve
-# every tool/URL, no confirmation prompts — needed for unattended/AFK use).
 # Deliberately NOT the bundled --yolo/--allow-all flag, which also disables
 # path verification (--allow-all-paths). Keeping that verification on turns
 # out to matter for the shell tool too, not just the built-in read/write/
 # edit tools: a non-interactive shell command referencing a path outside
 # the workspace/--add-dir set gets blocked outright (confirmed via live
 # testing), since there's no one to prompt for permission. Since there's no
-# human checkpoint before each tool call in --yolo mode:
-#   - the MCP allowlist swaps to a stricter read-only variant
-#     (mcp-config.sandbox.readonly.json) — no issue/MR/comment/worklog
+# human checkpoint before each tool call:
+#   - the MCP allowlist is the stricter read-only variant
+#     (mcp-config.sandbox.json) — no issue/MR/comment/worklog
 #     creation, only search/get tools.
 #   - the whole run is wrapped in `timeout` (default 2h, override with
-#     --yolo-timeout=<seconds>) so an unattended session can't run forever.
+#     --timeout=<seconds>) so an unattended session can't run forever.
 #
 # The container has no SSH credentials at all (see below) — the sandbox
 # only commits locally to the worktree; you `git push` from the host
@@ -41,19 +39,17 @@ SANDBOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="copilot-sandbox:latest"
 
 usage() {
-    echo "Usage: copilot-sandbox <branch> [repo-path] [--yolo] [--yolo-timeout=<seconds>]" >&2
+    echo "Usage: copilot-sandbox <branch> [repo-path] [--timeout=<seconds>]" >&2
     exit 1
 }
 
 [ $# -ge 1 ] || usage
 BRANCH="$1"
 REPO_PATH="$(pwd)"
-YOLO=0
-YOLO_TIMEOUT=7200 # 2h default; only applied when --yolo is set
+RUN_TIMEOUT=7200 # 2h default wall-clock cap
 for arg in "${@:2}"; do
     case "$arg" in
-        --yolo)             YOLO=1 ;;
-        --yolo-timeout=*)   YOLO_TIMEOUT="${arg#--yolo-timeout=}" ;;
+        --timeout=*)        RUN_TIMEOUT="${arg#--timeout=}" ;;
         *)                  REPO_PATH="$arg" ;;
     esac
 done
@@ -159,18 +155,14 @@ fi
 # the blast radius, overlay a restricted mcp-config.json that drops
 # destructive/state-changing tools instead of the host's unrestricted
 # "tools": ["*"] config. Mounted *after* the ~/.copilot dir mount above so
-# it overrides just this one file. See mcp-config.sandbox.example.json /
-# mcp-config.sandbox.readonly.example.json for the pattern to adapt to your
+# it overrides just this one file. See
+# mcp-config.sandbox.example.json for the pattern to adapt to your
 # own MCP servers.
 #
-# In --yolo mode there's no confirmation prompt before each tool call, so we
-# swap in a stricter read-only variant instead (search/get tools only — no
+# There's no confirmation prompt before each tool call in this sandbox, so
+# always use the stricter read-only variant (search/get tools only — no
 # create/comment/modify tools).
-if [ "$YOLO" -eq 1 ]; then
-    MCP_CONFIG_FILE="${SANDBOX_DIR}/mcp-config.sandbox.readonly.json"
-else
-    MCP_CONFIG_FILE="${SANDBOX_DIR}/mcp-config.sandbox.json"
-fi
+MCP_CONFIG_FILE="${SANDBOX_DIR}/mcp-config.sandbox.json"
 if [ -f "${MCP_CONFIG_FILE}" ]; then
     MOUNT_ARGS+=(-v "${MCP_CONFIG_FILE}:/home/sandbox/.copilot/mcp-config.json:ro")
 else
@@ -247,27 +239,22 @@ echo "[copilot-sandbox] launching (${ENGINE}) on branch '${BRANCH}' -> ${WORKTRE
 # the container doesn't need host networking for the old OAuth loopback
 # redirect. Keeping the container on its own default network namespace
 # limits its reach into other host/local services.
-CMD_ARGS=()
+CMD_ARGS=(--allow-all-tools --allow-all-urls)
+# Hard wall-clock cap: an unattended session should never be able to run
+# forever. `timeout` sends SIGTERM at RUN_TIMEOUT seconds (SIGKILL 10s
+# later if it doesn't exit); the container is still --rm'd either way.
+# `timeout` is GNU coreutils and isn't present by default on macOS —
+# Homebrew's coreutils package provides it as `gtimeout`. Fall back to no
+# cap (with a warning) if neither is available.
 RUN_PREFIX=()
-if [ "$YOLO" -eq 1 ]; then
-    # --allow-all-tools + --allow-all-urls, NOT the bundled --yolo/--allow-all
-    # (which also sets --allow-all-paths — see header comment).
-    CMD_ARGS+=(--allow-all-tools --allow-all-urls)
-    # Hard wall-clock cap: an unattended session should never be able to run
-    # forever. `timeout` sends SIGTERM at YOLO_TIMEOUT seconds (SIGKILL 10s
-    # later if it doesn't exit); the container is still --rm'd either way.
-    # `timeout` is GNU coreutils and isn't present by default on macOS —
-    # Homebrew's coreutils package provides it as `gtimeout`. Fall back to
-    # no cap (with a warning) if neither is available.
-    if command -v timeout >/dev/null 2>&1; then
-        RUN_PREFIX=(timeout --kill-after=10 "${YOLO_TIMEOUT}")
-    elif command -v gtimeout >/dev/null 2>&1; then
-        RUN_PREFIX=(gtimeout --kill-after=10 "${YOLO_TIMEOUT}")
-    else
-        echo "[copilot-sandbox] warning: no 'timeout' or 'gtimeout' found — running --yolo WITHOUT a wall-clock cap. On macOS, 'brew install coreutils' to get 'gtimeout'." >&2
-    fi
-    echo "[copilot-sandbox] --yolo: auto-approving all tools/URLs, read-only MCP config, capped at ${YOLO_TIMEOUT}s" >&2
+if command -v timeout >/dev/null 2>&1; then
+    RUN_PREFIX=(timeout --kill-after=10 "${RUN_TIMEOUT}")
+elif command -v gtimeout >/dev/null 2>&1; then
+    RUN_PREFIX=(gtimeout --kill-after=10 "${RUN_TIMEOUT}")
+else
+    echo "[copilot-sandbox] warning: no 'timeout' or 'gtimeout' found — running WITHOUT a wall-clock cap. On macOS, 'brew install coreutils' to get 'gtimeout'." >&2
 fi
+echo "[copilot-sandbox] auto-approving all tools/URLs, read-only MCP config, capped at ${RUN_TIMEOUT}s" >&2
 
 exec "${RUN_PREFIX[@]}" "$ENGINE" run --rm -it \
     "${UID_ARGS[@]}" \

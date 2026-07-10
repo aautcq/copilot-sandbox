@@ -2,7 +2,10 @@
 
 A generic, repo-agnostic sandbox for running GitHub Copilot CLI unattended
 ("AFK"/autopilot) against any git repo, isolated from your host and from
-production credentials/services.
+production credentials/services. Every session runs unattended, tool calls
+auto-approved, no confirmation prompts — if you want the regular
+interactive/confirm-each-tool Copilot CLI, just run `copilot` directly
+instead of this script.
 
 Not tied to any project's own Dockerfile/compose setup — this is a single
 image + script you maintain once and reuse across all your repos.
@@ -10,7 +13,7 @@ image + script you maintain once and reuse across all your repos.
 ## How it works
 
 ```
-copilot-sandbox <branch> [repo-path] [--yolo] [--yolo-timeout=<seconds>]
+copilot-sandbox <branch> [repo-path] [--timeout=<seconds>]
 ```
 
 1. Creates (or reuses) a **sibling git worktree** next to the target repo,
@@ -43,9 +46,7 @@ $EDITOR ~/copilot-sandbox/.env   # fill in COPILOT_GITHUB_TOKEN
 # MCP servers (optional — only needed if you want the agent to reach an
 # issue tracker, design tool, etc.):
 cp ~/copilot-sandbox/mcp-config.sandbox.example.json ~/copilot-sandbox/mcp-config.sandbox.json
-cp ~/copilot-sandbox/mcp-config.sandbox.readonly.example.json ~/copilot-sandbox/mcp-config.sandbox.readonly.json
-$EDITOR ~/copilot-sandbox/mcp-config.sandbox.json            # your real servers + full allowlist
-$EDITOR ~/copilot-sandbox/mcp-config.sandbox.readonly.json   # same servers, read-only allowlist (used in --yolo)
+$EDITOR ~/copilot-sandbox/mcp-config.sandbox.json   # your real servers, read-only allowlist
 
 # Personal workflow instructions (optional — see
 # "Standing workflow pipeline" below):
@@ -53,11 +54,11 @@ cp ~/copilot-sandbox/copilot-instructions.personal.example.md ~/copilot-sandbox/
 $EDITOR ~/copilot-sandbox/copilot-instructions.personal.md
 ```
 
-Both `mcp-config.sandbox*.json` and `copilot-instructions.personal.md` are
-gitignored — they're expected to hold your own server URLs/tool choices and
-workflow, not meant to be committed. Without them, the sandbox still works:
-it just runs with the host's unrestricted MCP config (or none) and the
-generic pipeline only.
+Both `mcp-config.sandbox.json` and `copilot-instructions.personal.md`
+are gitignored — they're expected to hold your own server URLs/tool choices
+and workflow, not meant to be committed. Without them, the sandbox still
+works: it just runs with the host's unrestricted MCP config (or none) and
+the generic pipeline only.
 
 ## Usage
 
@@ -72,10 +73,10 @@ Or from anywhere, pointing at a repo explicitly:
 copilot-sandbox <issue-id>-my-feature ~/dev/my-repo
 ```
 
-Add `--yolo` for unattended/AFK use (see "`--yolo` mode" below):
+Override the default 2h wall-clock cap (see "Timeout" below) if needed:
 
 ```bash
-copilot-sandbox <issue-id>-my-feature --yolo
+copilot-sandbox <issue-id>-my-feature --timeout=3600
 ```
 
 When you're done, exit the CLI (`ctrl+d` or `/exit`) — the container is
@@ -97,7 +98,7 @@ git worktree remove ../my-repo-<issue-id>-my-feature
 | `~/.copilot`                                   | `/home/sandbox/.copilot`                  | rw   |
 | `~/.gitconfig`                                  | `/home/sandbox/.gitconfig`                | ro   |
 | `~/.npm`, `~/.cache/pip`, `~/.m2`, `~/.gradle` | same path                                 | rw   |
-| `mcp-config.sandbox.json`                      | `/home/sandbox/.copilot/mcp-config.json`  | ro   |
+| `mcp-config.sandbox.json`             | `/home/sandbox/.copilot/mcp-config.json`  | ro   |
 | `copilot-instructions.sandbox.md` + `copilot-instructions.personal.md` | `/home/sandbox/.copilot/copilot-instructions.md` (concatenated) | ro |
 
 Notes:
@@ -116,11 +117,12 @@ Notes:
   handles this with `--userns=keep-id` (Podman) or
   `--user "$(id -u):$(id -g)"` (Docker), and the image sets
   `git config --system safe.directory '*'`.
-- `mcp-config.sandbox.json` and the combined instructions file are layered
-  *on top of* the `~/.copilot` mount (mounted after, so they override just
-  those files) — you get your OAuth session, but a restricted tool list and
-  the sandbox's own pipeline instructions. See "Security model" and
-  "Standing workflow pipeline" below.
+- `mcp-config.sandbox.json` and the combined instructions file are
+  layered *on top of* the `~/.copilot` mount (mounted after, so they
+  override just those files) — you get your OAuth session, but a
+  restricted, read-only tool list and the sandbox's own pipeline
+  instructions. See "Security model" and "Standing workflow pipeline"
+  below.
 - `~/.ssh` and `~/.config/gh` are **never mounted** — see "Security model".
 
 ## Copilot CLI auth
@@ -145,16 +147,12 @@ gnome-keyring passthrough" below.
   through MCP servers, already OAuth-authenticated on the host — the
   session is reused inside the container (see "MCP OAuth" below). Nothing
   to rotate, nothing in plain text on disk.
-- **Restricted MCP tool allowlist.** `mcp-config.sandbox.json` overrides
-  the host's unrestricted `"tools": ["*"]` config with an explicit list
-  that excludes destructive/state-changing tools — see
-  `mcp-config.sandbox.example.json` /
-  `mcp-config.sandbox.readonly.example.json` for the pattern (adapt to
-  whatever MCP servers you actually use: keep read/search/comment tools,
-  drop anything that deletes, force-modifies, or otherwise changes state
-  you don't want an unattended agent touching).
-  - In `--yolo` mode the allowlist swaps to a stricter read-only variant —
-    see "`--yolo` mode" below.
+- **Restricted, read-only MCP tool allowlist.** There's no confirmation
+  prompt before each tool call in this sandbox, so `mcp-config.sandbox.json`
+  overrides the host's unrestricted `"tools": ["*"]` config with an
+  explicit list of search/get-only tools — no create/comment/modify tools.
+  See `mcp-config.sandbox.example.json` for the pattern (adapt to
+  whatever MCP servers you actually use).
 - **No SSH/gh credentials of any kind enter the container.** Git push
   happens outside the sandbox entirely: the sandbox can only `git commit`
   locally into the worktree; you `git push` from the host afterward using
@@ -192,38 +190,37 @@ natively, so this lets the container read your **already-authorized**
 tokens directly — no fresh OAuth handshake or browser needed inside the
 sandbox.
 
-## `--yolo` mode
+## Unattended operation
 
-`copilot-sandbox <branch> --yolo` auto-approves tool calls
-(`--allow-all-tools --allow-all-urls`) so the session can run unattended —
-deliberately not the bundled `--yolo`/`--allow-all` flag, which also
-disables Copilot's own path verification (`--allow-all-paths`). Keeping
-that verification on is a real extra layer on top of the read-only
-repo-root mount, and it also gates the shell tool itself (a command
-referencing a path outside the workspace is blocked outright, since
-there's no one to prompt in non-interactive mode).
+Every session auto-approves tool calls (`--allow-all-tools --allow-all-urls`)
+so it can run unattended — deliberately not the bundled `--yolo`/
+`--allow-all` flag, which also disables Copilot's own path verification
+(`--allow-all-paths`). Keeping that verification on is a real extra layer
+on top of the read-only repo-root mount, and it also gates the shell tool
+itself (a command referencing a path outside the workspace is blocked
+outright, since there's no one to prompt in non-interactive mode).
 
-Since there's no human checkpoint before each tool call in this mode:
-- The MCP allowlist swaps to a stricter **`mcp-config.sandbox.readonly.json`**:
-  only search/get tools — no create/comment/modify tools.
+Since there's no human checkpoint before each tool call:
+- The MCP allowlist is always the read-only variant
+  (`mcp-config.sandbox.json`) — only search/get tools, no
+  create/comment/modify tools.
 - The whole run is wrapped in `timeout --kill-after=10 <seconds>` (default
-  7200s/2h, override with `--yolo-timeout=<seconds>`), so an unattended
-  session can't run forever.
+  7200s/2h, override with `--timeout=<seconds>`), so a session can't run
+  forever.
 
 Git push still isn't possible from inside the sandbox at all (see
-"Security model" above) — so an unattended `--yolo` run can commit locally
-but never push, by construction, not just by policy.
+"Security model" above) — so a run can commit locally but never push, by
+construction, not just by policy.
 
 ## Standing workflow pipeline
 
-Every sandbox session — `--yolo` or not — follows the same fixed pipeline,
-defined in `copilot-instructions.sandbox.md` (generic, tracked in git) and
-optionally extended by `copilot-instructions.personal.md` (your own
-workflow specifics, gitignored — see
-`copilot-instructions.personal.example.md`). Both are concatenated and
-mounted read-only over the container's global instructions — your host's
-own instructions file is untouched, and the repo's own `AGENTS.md` still
-loads normally alongside it:
+Every sandbox session follows the same fixed pipeline, defined in
+`copilot-instructions.sandbox.md` (generic, tracked in git) and optionally
+extended by `copilot-instructions.personal.md` (your own workflow
+specifics, gitignored — see `copilot-instructions.personal.example.md`).
+Both are concatenated and mounted read-only over the container's global
+instructions — your host's own instructions file is untouched, and the
+repo's own `AGENTS.md` still loads normally alongside it:
 
 1. **Determine the task** — from whatever you type once dropped into the
    session, or from your personal instructions if you've set up a
@@ -259,12 +256,12 @@ Known differences/requirements:
   `--userns=keep-id`/`--user "$(id -u):$(id -g)"` are expected to still
   work correctly through that VM.
 - Install GNU coreutils (`brew install coreutils`) so `gtimeout` is
-  available for the `--yolo` wall-clock cap — without it, `--yolo` runs
-  with no timeout (a warning is printed).
+  available for the wall-clock cap — without it, sessions run with no
+  timeout (a warning is printed).
 - No D-Bus/gnome-keyring passthrough: macOS has no D-Bus session bus, so
   MCP OAuth session reuse doesn't work the way it does on Linux. Any MCP
   server that needs auth will need a static token/header in your MCP
-  config instead (`mcp-config.sandbox*.json`) on macOS.
+  config instead (`mcp-config.sandbox.json`) on macOS.
 
 ## Further improvements to do
 

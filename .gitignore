@@ -1,4 +1,3 @@
 .env
 mcp-config.sandbox.json
-mcp-config.sandbox.readonly.json
 copilot-instructions.personal.md

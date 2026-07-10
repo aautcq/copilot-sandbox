@@ -6,9 +6,7 @@
       "headers": {},
       "tools": [
         "get_issue",
-        "search_issues",
-        "create_issue",
-        "add_comment"
+        "search_issues"
       ]
     }
   }
