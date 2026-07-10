@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# copilot-sandbox <branch> [repo-path] [--yolo] [--yolo-timeout=<seconds>]
+#
+# Creates/reuses a sibling git worktree for <branch> next to the target repo,
+# then launches a throwaway, isolated container (Podman preferred, Docker
+# fallback) with that worktree mounted, and drops you into an interactive
+# Copilot CLI session inside it.
+#
+# The container is auto-removed on exit. The worktree (and any commits made
+# inside the container) always persist on the host regardless.
+#
+# --yolo: run Copilot with --allow-all-tools --allow-all-urls (auto-approve
+# every tool/URL, no confirmation prompts — needed for unattended/AFK use).
+# Deliberately NOT the bundled --yolo/--allow-all flag, which also disables
+# path verification (--allow-all-paths). Keeping that verification on turns
+# out to matter for the shell tool too, not just the built-in read/write/
+# edit tools: a non-interactive shell command referencing a path outside
+# the workspace/--add-dir set gets blocked outright (confirmed via live
+# testing), since there's no one to prompt for permission. Since there's no
+# human checkpoint before each tool call in --yolo mode:
+#   - the MCP allowlist swaps to a stricter read-only variant
+#     (mcp-config.sandbox.readonly.json) — no issue/MR/comment/worklog
+#     creation, only search/get tools.
+#   - the whole run is wrapped in `timeout` (default 2h, override with
+#     --yolo-timeout=<seconds>) so an unattended session can't run forever.
+#
+# The container has no SSH credentials at all (see below) — the sandbox
+# only commits locally to the worktree; you `git push` from the host
+# afterward. Rely on your git host's server-side branch protection as the
+# backstop for that push, same as any other host-side git usage.
+#
+# A standing pipeline (self-grill -> implement -> code-review loop) applies
+# to every session — see copilot-instructions.sandbox.md (generic, tracked
+# in git) and copilot-instructions.personal.md (your own workflow specifics,
+# gitignored — see copilot-instructions.personal.example.md for the pattern).
+# You state the task yourself once dropped into the session.
+
+set -euo pipefail
+
+SANDBOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+IMAGE="copilot-sandbox:latest"
+
+usage() {
+    echo "Usage: copilot-sandbox <branch> [repo-path] [--yolo] [--yolo-timeout=<seconds>]" >&2
+    exit 1
+}
+
+[ $# -ge 1 ] || usage
+BRANCH="$1"
+REPO_PATH="$(pwd)"
+YOLO=0
+YOLO_TIMEOUT=7200 # 2h default; only applied when --yolo is set
+for arg in "${@:2}"; do
+    case "$arg" in
+        --yolo)             YOLO=1 ;;
+        --yolo-timeout=*)   YOLO_TIMEOUT="${arg#--yolo-timeout=}" ;;
+        *)                  REPO_PATH="$arg" ;;
+    esac
+done
+
+# Resolve to the repo's top-level directory.
+REPO_ROOT="$(cd "$REPO_PATH" && git rev-parse --show-toplevel 2>/dev/null)" \
+    || { echo "error: '$REPO_PATH' is not inside a git repository" >&2; exit 1; }
+
+REPO_NAME="$(basename "$REPO_ROOT")"
+REPO_PARENT="$(dirname "$REPO_ROOT")"
+# Sanitize branch name for use in a directory name (slashes -> dashes).
+SAFE_BRANCH="${BRANCH//\//-}"
+WORKTREE_DIR="${REPO_PARENT}/${REPO_NAME}-${SAFE_BRANCH}"
+
+# --- Container engine detection: Podman preferred, Docker fallback -------
+# UID_ARGS keeps the container's file writes owned by the current host user
+# (both engines otherwise remap UIDs in ways that break writes/git ops on
+# the bind-mounted worktree).
+if command -v podman >/dev/null 2>&1; then
+    ENGINE=podman
+    UID_ARGS=(--userns=keep-id)
+elif command -v docker >/dev/null 2>&1; then
+    ENGINE=docker
+    UID_ARGS=(--user "$(id -u):$(id -g)")
+else
+    echo "error: neither podman nor docker is installed" >&2
+    exit 1
+fi
+
+# --- Build the image if it doesn't exist yet ------------------------------
+if ! "$ENGINE" image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "[copilot-sandbox] building $IMAGE (first run only)..."
+    "$ENGINE" build -t "$IMAGE" "$SANDBOX_DIR"
+fi
+
+# --- Create or reuse the git worktree -------------------------------------
+if [ -d "$WORKTREE_DIR" ]; then
+    echo "[copilot-sandbox] reusing existing worktree: $WORKTREE_DIR"
+else
+    echo "[copilot-sandbox] creating worktree: $WORKTREE_DIR (branch: $BRANCH)"
+    (cd "$REPO_ROOT" && git worktree add "$WORKTREE_DIR" "$BRANCH" 2>/dev/null) \
+        || (cd "$REPO_ROOT" && git worktree add -b "$BRANCH" "$WORKTREE_DIR")
+fi
+
+# --- Assemble mounts -------------------------------------------------------
+# IMPORTANT: a git worktree's .git file is a pointer containing the *absolute
+# host path* to the main repo's .git/worktrees/<name> admin dir (e.g.
+# "gitdir: /home/you/dev/foo/.git/worktrees/foo-branch"). Git resolves this
+# path literally inside the container, so both the worktree AND the main
+# repo must be mounted at their real host paths (not remapped) for git
+# commands to work at all.
+MOUNT_ARGS=(
+    # Main repo root is read-only: the agent should only ever edit files in
+    # the worktree, never the main checkout. Only .git needs to be writable
+    # (shared object store/refs/worktree admin dir that `git commit` etc.
+    # from the worktree write into) — and .git/hooks is carved back out as
+    # read-only beneath that, so a compromised/injected session can't plant
+    # a hook that would silently execute on the host next time you run git
+    # there outside the sandbox. Mount order doesn't matter: both engines
+    # resolve nested binds by path specificity, most specific wins.
+    -v "${REPO_ROOT}:${REPO_ROOT}:ro"
+    -v "${REPO_ROOT}/.git:${REPO_ROOT}/.git:rw"
+    -v "${REPO_ROOT}/.git/hooks:${REPO_ROOT}/.git/hooks:ro"
+    -v "${WORKTREE_DIR}:${WORKTREE_DIR}:rw"
+    -v "${HOME}/.copilot:/home/sandbox/.copilot:rw"
+)
+ENV_ARGS=()
+
+# Reuse host git identity where present (read-only: the container should not
+# be able to rewrite your host git config).
+#
+# NOTE on SSH: ~/.ssh is intentionally NOT mounted at all — handing the
+# container a key (or a forwarded agent) would mean it can reach every repo
+# that credential has access to, not just this one, and some auth setups
+# (hardware-backed keys, PKCS11 agents) can't be forwarded into a headless
+# container anyway. Workflow instead: the sandbox commits locally to the
+# worktree (which always persists on host); you `git push` from the
+# worktree directory on your host afterward, using your normal host auth.
+# No SSH credentials ever enter the container, and there's nothing there to
+# exfiltrate or misuse.
+[ -f "${HOME}/.gitconfig" ]        && MOUNT_ARGS+=(-v "${HOME}/.gitconfig:/home/sandbox/.gitconfig:ro")
+
+# Note: ~/.config/gh is intentionally NOT mounted. github-mcp-server and
+# Copilot's own login both authenticate via COPILOT_GITHUB_TOKEN (see .env
+# below) — a gh CLI session isn't needed, and it would otherwise expose a
+# plaintext, broader-scoped OAuth token to the container for no benefit.
+
+# Shared package manager caches (rw), only mounted if present. Pip's cache
+# lives at a different path on macOS than on Linux.
+[ -d "${HOME}/.npm" ]              && MOUNT_ARGS+=(-v "${HOME}/.npm:/home/sandbox/.npm:rw")
+if [ "$(uname -s)" = "Darwin" ]; then
+    PIP_CACHE_DIR="${HOME}/Library/Caches/pip"
+else
+    PIP_CACHE_DIR="${HOME}/.cache/pip"
+fi
+[ -d "${PIP_CACHE_DIR}" ]          && MOUNT_ARGS+=(-v "${PIP_CACHE_DIR}:/home/sandbox/.cache/pip:rw")
+[ -d "${HOME}/.m2" ]               && MOUNT_ARGS+=(-v "${HOME}/.m2:/home/sandbox/.m2:rw")
+[ -d "${HOME}/.gradle" ]           && MOUNT_ARGS+=(-v "${HOME}/.gradle:/home/sandbox/.gradle:rw")
+
+# --- MCP: reuse host's OAuth session, but cap the tool allowlist ----------
+# MCP server access is already OAuth-authenticated on the host (~/.copilot
+# mount above reuses that session — no static API tokens needed). To bound
+# the blast radius, overlay a restricted mcp-config.json that drops
+# destructive/state-changing tools instead of the host's unrestricted
+# "tools": ["*"] config. Mounted *after* the ~/.copilot dir mount above so
+# it overrides just this one file. See mcp-config.sandbox.example.json /
+# mcp-config.sandbox.readonly.example.json for the pattern to adapt to your
+# own MCP servers.
+#
+# In --yolo mode there's no confirmation prompt before each tool call, so we
+# swap in a stricter read-only variant instead (search/get tools only — no
+# create/comment/modify tools).
+if [ "$YOLO" -eq 1 ]; then
+    MCP_CONFIG_FILE="${SANDBOX_DIR}/mcp-config.sandbox.readonly.json"
+else
+    MCP_CONFIG_FILE="${SANDBOX_DIR}/mcp-config.sandbox.json"
+fi
+if [ -f "${MCP_CONFIG_FILE}" ]; then
+    MOUNT_ARGS+=(-v "${MCP_CONFIG_FILE}:/home/sandbox/.copilot/mcp-config.json:ro")
+else
+    echo "[copilot-sandbox] warning: ${MCP_CONFIG_FILE} not found — using host's unrestricted MCP config. See mcp-config.sandbox.example.json to set up a restricted one." >&2
+fi
+
+# --- Standing pipeline instructions (always mounted, every session) -------
+# copilot-instructions.sandbox.md defines the generic self-grill -> implement
+# -> code-review-loop pipeline, tracked in git. copilot-instructions.personal.md
+# (gitignored, optional) adds your own workflow specifics on top — e.g. how
+# to derive a task from your issue tracker's ticket ID convention, or how to
+# pull in linked design files. See copilot-instructions.personal.example.md
+# for the pattern. Both are concatenated into a temp file and overlaid
+# read-only on top of the ~/.copilot mount (same layering trick as the MCP
+# config above) — this only replaces that one file inside the container,
+# your host's ~/.copilot/copilot-instructions.md is untouched. The repo's
+# own AGENTS.md still loads normally from the worktree alongside this.
+GENERIC_INSTRUCTIONS_FILE="${SANDBOX_DIR}/copilot-instructions.sandbox.md"
+PERSONAL_INSTRUCTIONS_FILE="${SANDBOX_DIR}/copilot-instructions.personal.md"
+if [ -f "${GENERIC_INSTRUCTIONS_FILE}" ]; then
+    COMBINED_INSTRUCTIONS_FILE="$(mktemp)"
+    trap 'rm -f "${COMBINED_INSTRUCTIONS_FILE}"' EXIT
+    cat "${GENERIC_INSTRUCTIONS_FILE}" > "${COMBINED_INSTRUCTIONS_FILE}"
+    if [ -f "${PERSONAL_INSTRUCTIONS_FILE}" ]; then
+        printf '\n' >> "${COMBINED_INSTRUCTIONS_FILE}"
+        cat "${PERSONAL_INSTRUCTIONS_FILE}" >> "${COMBINED_INSTRUCTIONS_FILE}"
+    fi
+    MOUNT_ARGS+=(-v "${COMBINED_INSTRUCTIONS_FILE}:/home/sandbox/.copilot/copilot-instructions.md:ro")
+else
+    echo "[copilot-sandbox] warning: ${GENERIC_INSTRUCTIONS_FILE} not found — sandbox pipeline instructions will not be applied." >&2
+fi
+
+# --- MCP OAuth tokens: reuse host's unlocked secret store via D-Bus --------
+# The MCP OAuth *access/refresh* tokens (unlike the client-registration
+# metadata cached under ~/.copilot/mcp-oauth-config/) are stored in the
+# host's OS keychain (gnome-keyring, via the Secret Service D-Bus API on
+# Linux). Copilot CLI talks to it with its own embedded D-Bus client — no
+# libsecret.so or dbus-daemon package needed in the image, just the socket.
+# Passing the host's session bus through lets the container read the
+# *already-authorized* tokens directly, so it never needs to open a browser
+# or redo the OAuth handshake at all (which would fail anyway: the container
+# has no browser to auto-launch, and the CLI prints no manual fallback URL).
+#
+# This is Linux-only: macOS has no D-Bus session bus/gnome-keyring (Copilot
+# CLI uses the macOS Keychain instead, which isn't bind-mountable the same
+# way). On macOS, MCP servers that need auth will have to use a static
+# token/header in the MCP config instead (see mcp-config.sandbox.example.json).
+if [ "$(uname -s)" = "Darwin" ]; then
+    echo "[copilot-sandbox] note: running on macOS — D-Bus/keyring OAuth passthrough is unavailable here; use a static token/header in your MCP config for any server that needs auth." >&2
+else
+    DBUS_SOCK="/run/user/$(id -u)/bus"
+    if [ -S "${DBUS_SOCK}" ]; then
+        MOUNT_ARGS+=(-v "${DBUS_SOCK}:${DBUS_SOCK}")
+        ENV_ARGS+=(-e "DBUS_SESSION_BUS_ADDRESS=unix:path=${DBUS_SOCK}")
+    else
+        echo "[copilot-sandbox] warning: ${DBUS_SOCK} not found — MCP OAuth will not be able to reuse your host session and will likely time out." >&2
+    fi
+fi
+
+# --- Copilot CLI's own auth ------------------------------------------------
+# Separate from the MCP tokens above: without COPILOT_GITHUB_TOKEN, `copilot
+# login`'s browser/device flow still requires interactive confirmation on
+# first run. Copilot CLI's own documented mechanism for this exact case is a
+# token via env var — see .env.example.
+if [ -f "${SANDBOX_DIR}/.env" ]; then
+    ENV_ARGS+=(--env-file "${SANDBOX_DIR}/.env")
+else
+    echo "[copilot-sandbox] warning: ${SANDBOX_DIR}/.env not found — copilot will prompt to log in every run (see .env.example)." >&2
+fi
+
+echo "[copilot-sandbox] launching (${ENGINE}) on branch '${BRANCH}' -> ${WORKTREE_DIR}"
+# Note: no --network=host. MCP OAuth tokens come from the D-Bus/keyring
+# passthrough above (already-authorized, no fresh browser flow needed), so
+# the container doesn't need host networking for the old OAuth loopback
+# redirect. Keeping the container on its own default network namespace
+# limits its reach into other host/local services.
+CMD_ARGS=()
+RUN_PREFIX=()
+if [ "$YOLO" -eq 1 ]; then
+    # --allow-all-tools + --allow-all-urls, NOT the bundled --yolo/--allow-all
+    # (which also sets --allow-all-paths — see header comment).
+    CMD_ARGS+=(--allow-all-tools --allow-all-urls)
+    # Hard wall-clock cap: an unattended session should never be able to run
+    # forever. `timeout` sends SIGTERM at YOLO_TIMEOUT seconds (SIGKILL 10s
+    # later if it doesn't exit); the container is still --rm'd either way.
+    # `timeout` is GNU coreutils and isn't present by default on macOS —
+    # Homebrew's coreutils package provides it as `gtimeout`. Fall back to
+    # no cap (with a warning) if neither is available.
+    if command -v timeout >/dev/null 2>&1; then
+        RUN_PREFIX=(timeout --kill-after=10 "${YOLO_TIMEOUT}")
+    elif command -v gtimeout >/dev/null 2>&1; then
+        RUN_PREFIX=(gtimeout --kill-after=10 "${YOLO_TIMEOUT}")
+    else
+        echo "[copilot-sandbox] warning: no 'timeout' or 'gtimeout' found — running --yolo WITHOUT a wall-clock cap. On macOS, 'brew install coreutils' to get 'gtimeout'." >&2
+    fi
+    echo "[copilot-sandbox] --yolo: auto-approving all tools/URLs, read-only MCP config, capped at ${YOLO_TIMEOUT}s" >&2
+fi
+
+exec "${RUN_PREFIX[@]}" "$ENGINE" run --rm -it \
+    "${UID_ARGS[@]}" \
+    "${MOUNT_ARGS[@]}" \
+    "${ENV_ARGS[@]}" \
+    -w "${WORKTREE_DIR}" \
+    --entrypoint copilot \
+    "$IMAGE" \
+    "${CMD_ARGS[@]}"

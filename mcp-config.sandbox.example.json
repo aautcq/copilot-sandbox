@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "example-issue-tracker": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": {},
+      "tools": [
+        "get_issue",
+        "search_issues",
+        "create_issue",
+        "add_comment"
+      ]
+    }
+  }
+}
